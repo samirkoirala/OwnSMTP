@@ -1,15 +1,22 @@
 """SMTP message construction and delivery."""
 
 import logging
+import mimetypes
 import smtplib
 import ssl
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
+from http.client import HTTPException, HTTPMessage
+from typing import IO
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .config import Settings
-from .schemas import EmailRequest
+from .schemas import EmailRequest, is_s3_url
 
 logger = logging.getLogger(__name__)
+
+# Most SMTP providers reject messages above about 25 MB.
+MAX_S3_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 
 class MailDeliveryError(Exception):
@@ -18,6 +25,36 @@ class MailDeliveryError(Exception):
 
 class SenderNotAllowedError(Exception):
     """Raised when a request uses a sender outside the configured domains."""
+
+
+class AttachmentError(Exception):
+    """Raised when an S3 attachment cannot be downloaded."""
+
+
+class _S3RedirectHandler(HTTPRedirectHandler):
+    """Follow S3's regional redirects, but never leave S3."""
+
+    def redirect_request(
+        self, req: Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+    ) -> Request | None:
+        if not is_s3_url(newurl):
+            raise OSError("Redirect outside S3")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_s3(url: str, filename: str, limit: int, timeout: float) -> bytes:
+    try:
+        with build_opener(_S3RedirectHandler).open(url, timeout=timeout) as response:
+            data: bytes = response.read(limit + 1)
+            unread = response.length
+    except (OSError, HTTPException, ValueError):
+        # The URL may be presigned, so keep it out of the error.
+        raise AttachmentError(f"Could not download attachment: {filename}") from None
+    if len(data) > limit:
+        raise AttachmentError("S3 attachments must not exceed 25 MB in total")
+    if unread:  # read(n) returns short data silently if the connection drops
+        raise AttachmentError(f"Could not download attachment: {filename}")
+    return data
 
 
 class SMTPMailer:
@@ -87,4 +124,22 @@ class SMTPMailer:
             message.add_alternative(request.body, subtype="html")
         else:
             message.set_content(request.body)
+        self._add_attachments(message, request)
         return message
+
+    def _add_attachments(self, message: EmailMessage, request: EmailRequest) -> None:
+        s3_budget = MAX_S3_ATTACHMENT_BYTES
+        for attachment in request.attachments:
+            filename = attachment.filename or "attachment"
+            data = attachment.content
+            if data is None:
+                data = _download_s3(
+                    str(attachment.url), filename, s3_budget, self.settings.smtp_timeout_seconds
+                )
+                s3_budget -= len(data)
+            mime_type, encoding = mimetypes.guess_type(filename)
+            # message/* and multipart/* must not be base64-encoded (RFC 2045).
+            if not mime_type or encoding or mime_type.startswith(("message/", "multipart/")):
+                mime_type = "application/octet-stream"
+            maintype, subtype = mime_type.split("/", 1)
+            message.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)

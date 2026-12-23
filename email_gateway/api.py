@@ -5,7 +5,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from .config import Settings, get_settings
-from .mailer import MailDeliveryError, SenderNotAllowedError, SMTPMailer
+from .mailer import AttachmentError, MailDeliveryError, SenderNotAllowedError, SMTPMailer
 from .schemas import EmailRequest, EmailResponse, HealthResponse
 from .security import require_api_key
 
@@ -33,7 +33,7 @@ def deliver_email(
 ) -> EmailResponse:
     try:
         SMTPMailer(settings).send(email_request)
-    except SenderNotAllowedError as exc:
+    except (AttachmentError, SenderNotAllowedError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
