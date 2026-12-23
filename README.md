@@ -66,6 +66,31 @@ Generate `API_KEY` with:
 openssl rand -hex 32
 ```
 
+## Attachments
+
+Add `attachments` (up to 20) to `POST /v1/emails`. Each one has either `content` or `url`:
+
+```bash
+curl http://127.0.0.1:8000/v1/emails \
+  -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "recipient_email": ["person@example.com"],
+    "subject": "Your invoice",
+    "body": "<p>Attached.</p>",
+    "attachments": [
+      {"filename": "hello.txt", "content": "SGVsbG8="},
+      {"url": "https://my-bucket.s3.us-east-1.amazonaws.com/invoice.pdf?X-Amz-Signature=..."}
+    ]
+  }'
+```
+
+- `content`: base64-encoded file. `filename` is required. Limit: 10 MB total, measured after decoding.
+- `url`: public or presigned Amazon S3 HTTPS URL. The relay downloads the file and attaches it.
+  `filename` defaults to the object name. Limit: 25 MB total.
+
+Your SMTP provider may enforce a lower message size, and base64 encoding adds about 37%.
+
 ## Kubernetes
 
 Edit the values in [`deploy/kubernetes.yaml`](deploy/kubernetes.yaml), then deploy:
